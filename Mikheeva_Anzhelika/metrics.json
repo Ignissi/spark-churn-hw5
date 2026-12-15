@@ -1,0 +1,32 @@
+{
+  "data": {
+    "n_train": 100000,
+    "n_holdout": 20000,
+    "n_missing_total_charges": 4959,
+    "n_tenure_label_empty": 0,
+    "churn_rate": 0.2649,
+    "top_contract_category": "Month-to-month",
+    "top_contract_share": 0.5516,
+    "leaky_columns_dropped": [
+      "SupportInteractions",
+      "AvgMonthlyCharge"
+    ]
+  },
+  "holdout": {
+    "pr_auc": null,
+    "roc_auc": null
+  },
+  "shifted": {
+    "pr_auc": null,
+    "roc_auc": null
+  },
+  "pipeline": {
+    "n_partitions_used": 4,
+    "shuffle_write_bytes": 0,
+    "cv_pr_auc_mean": 0.5212374920557553,
+    "cv_num_folds": 3,
+    "final_maxDepth": 3,
+    "final_maxIter": 20,
+    "runtime_seconds": 39.7
+  }
+}
