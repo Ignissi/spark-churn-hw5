@@ -17,10 +17,9 @@ def main():
     parser.add_argument("--input", required=True, help="исходный Parquet")
     parser.add_argument("--out", required=True, help="каталог с прогнозами")
     args = parser.parse_args()
-    spark = (SparkSession.builder.master("local[4]").appName("Churn | Mikheeva | prediction")
+    with (SparkSession.builder.master("local[4]").appName("Churn | Mikheeva | prediction")
              .config("spark.sql.shuffle.partitions", 4)
-             .config("spark.ui.showConsoleProgress", "false").getOrCreate())
-    try:
+             .config("spark.ui.showConsoleProgress", "false").getOrCreate()) as spark:
         model = PipelineModel.load(args.model)
         df = apply_fe(spark.read.parquet(args.input))
         # Вектор упорядочен по классу: [остался, ушёл].
@@ -35,8 +34,6 @@ def main():
                        F.avg("probability").alias("mean_score"))
          .write.mode("overwrite").parquet(args.out))
         print(f"[predict] {args.input} -> {args.out}: {obs.get}", flush=True)
-    finally:
-        spark.stop()
 
 
 if __name__ == "__main__":

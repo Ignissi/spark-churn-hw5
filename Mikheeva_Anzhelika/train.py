@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 from urllib.request import build_opener, ProxyHandler
@@ -58,11 +57,8 @@ class BalancedGBT(GBTClassifier):
 
     def _fit(self, dataset):
         p = dataset.agg(F.avg("Churn")).first()[0]
-        if p is None or not 0 < p < 1:
-            raise ValueError("Для обучения нужны оба класса Churn.")
-        weight = F.when(F.col("Churn") == 1, 0.5 / p).otherwise(0.5 / (1 - p))
-        # Возвращается стандартный GBTClassificationModel, без Python-стадий.
-        return super()._fit(dataset.withColumn(self.getWeightCol(), weight))
+        frequency = F.when(F.col("Churn") == 1, p).otherwise(1 - p)
+        return super()._fit(dataset.withColumn(self.getWeightCol(), 0.5 / frequency))
 
 
 def make_pipeline(extra=()):
@@ -81,8 +77,6 @@ def make_pipeline(extra=()):
 
 def scores(rows):
     y, prob = zip(*rows)
-    if set(y) != {0, 1} or None in prob:
-        raise ValueError("Для оценки нужны прогнозы и метки двух классов.")
     return {"pr_auc": float(average_precision_score(y, prob)),
             "roc_auc": float(roc_auc_score(y, prob))}
 
@@ -101,10 +95,13 @@ def eval_on(spark, model, data_dir, name):
 
 
 def paired_scores(pred, truth, name):
-    """Проверяю полноту пары: пропуск, повтор или несовпадение id — ошибка."""
+    """Сопоставляю ответы по id, а не по порядку строк в двух файлах."""
     rows = pred.join(truth, "id", "full").select("id", "Churn", "score").collect()
-    if not rows or len({r.id for r in rows}) != len(rows) or any(r.id is None for r in rows):
-        raise ValueError(f"{name}: ключи должны быть уникальными и непустыми.")
+    ids = {r.id for r in rows if r.id is not None}
+    complete = len(ids) == len(rows) and all(r.score is not None for r in rows)
+    if not complete or {r.Churn for r in rows} != {0, 1}:
+        print(f"{name}: для оценки нужны совпадающие id и метки обоих классов.")
+        return {"pr_auc": None, "roc_auc": None}
     return scores([(r.Churn, r.score) for r in rows])
 
 
@@ -113,14 +110,12 @@ def last_shuffle(sc):
     if not sc.uiWebUrl:
         return None
     url = f"{sc.uiWebUrl}/api/v1/applications/{sc.applicationId}/stages?status=COMPLETE"
-    try:
-        with build_opener(ProxyHandler({})).open(url, timeout=5) as response:
-            s = max(json.load(response), key=lambda stage: (stage["completionTime"], stage["stageId"]))
-        print(f"Spark UI: stage {s['stageId']}, shuffle write {s['shuffleWriteBytes']} B")
-        return int(s["shuffleWriteBytes"])
-    except (OSError, KeyError, ValueError) as e:
-        print(f"Spark UI недоступен: {e}")
-        return None
+    with build_opener(ProxyHandler({})).open(url, timeout=5) as response:
+        stages = json.load(response)
+    last = max(stages, key=lambda s: (s["completionTime"], s["stageId"]))
+    print(f"Spark UI: stage {last['stageId']}, shuffle write {last['shuffleWriteBytes']} B")
+    return last["shuffleWriteBytes"]
+
 
 def diagnostics(spark, raw, directory):
     """Отдельный контрольный эксперимент. Итоговую модель и metrics.json не меняю."""
@@ -179,9 +174,8 @@ def diagnostics(spark, raw, directory):
                     F.avg((F.col("score") > 0.5).cast("double")).alias("share_positive")).first())
     base.unpersist()
 
+
 def main():
-    if sys.platform == "win32":
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--train", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -194,16 +188,15 @@ def main():
     data_dir = train_path.parent
     metrics_path = Path(__file__).with_name("metrics.json")
     t0 = time.perf_counter()
-    spark = (SparkSession.builder.master("local[4]").appName("Churn | Mikheeva | 3-fold CV")
+    with (SparkSession.builder.master("local[4]").appName("Churn | Mikheeva | 3-fold CV")
              .config("spark.driver.memory", "3g")
              .config("spark.ui.showConsoleProgress", "false")
              .config("spark.ui.retainedJobs", "1500")
              .config("spark.ui.retainedStages", "3000")
              .config("spark.sql.shuffle.partitions", 200 if args.baseline else PARTS)
              .config("spark.sql.adaptive.enabled", "false")
-             .getOrCreate())
-    spark.sparkContext.setLogLevel("WARN")
-    try:
+             .getOrCreate()) as spark:
+        spark.sparkContext.setLogLevel("WARN")
         print("[1/5] Чтение данных. Spark UI:", spark.sparkContext.uiWebUrl, flush=True)
         raw = spark.read.parquet(str(train_path))
         if args.diagnostics:
@@ -228,7 +221,8 @@ def main():
         t1 = time.perf_counter()
         cv_model = cv.fit(df)
         print(f"CV + refit: {time.perf_counter() - t1:.2f} с", flush=True)
-        print("Глубина, среднее, σ:", list(zip(DEPTHS, cv_model.avgMetrics, cv_model.stdMetrics)))
+        for depth, mean, std in zip(DEPTHS, cv_model.avgMetrics, cv_model.stdMetrics):
+            print(f"Глубина {depth}: PR-AUC = {mean:.6f}, стандартное отклонение = {std:.6f}")
         best = cv_model.bestModel
         tree = best.stages[-1]
         df.unpersist()
@@ -252,8 +246,6 @@ def main():
         if args.ui_seconds > 0:
             print("Осмотр Spark UI:", spark.sparkContext.uiWebUrl, flush=True)
             time.sleep(args.ui_seconds)
-    finally:
-        spark.stop()
 
 
 if __name__ == "__main__":
